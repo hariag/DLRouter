@@ -200,6 +200,10 @@ class DLSlimeStageExecutor:
                 'dlslime_stage_offer': offer.model_dump(),
             },
         }
+        # DLRouter's OpenAI-compatible request model supplies the LMDeploy
+        # no-session sentinel (-1); vLLM 0.33 accepts only string session IDs.
+        # Non-default sessions were rejected before prefill.
+        decode.pop('session_id', None)
         result = await self._forward(context, pair.decode_url, decode, attempt)
         if 'error' in result or not isinstance(result.get('choices'), list) or not result['choices']:
             raise ValueError('invalid decode completion')

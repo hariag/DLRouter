@@ -13,6 +13,7 @@ from dlrouter.backends.vllm.backend import VLLMBackend
 from dlrouter.backends.vllm.dlslime_stage import DLSlimeStageExecutor, StageOffer, StageReceipt
 from dlrouter.backends.vllm.kv_transfer import VLLMKVTransferAdapter
 from dlrouter.constants import EngineRole
+from dlrouter.models.protocol import CompletionRequest
 
 
 SOURCE = 'http://127.0.0.1:8200'
@@ -177,7 +178,12 @@ async def test_timeout_and_cancellation_do_not_reach_decode():
 @pytest.mark.asyncio
 async def test_rejects_unsupported_request_and_unknown_pair_before_forwarding():
     executor, coordinator, sequence = _setup()
-    for request in ({**REQUEST, 'kv_transfer_params': {}}, {**REQUEST, 'prompt': [[1]]}, {**REQUEST, 'n': 2}):
+    for request in (
+        {**REQUEST, 'kv_transfer_params': {}},
+        {**REQUEST, 'prompt': [[1]]},
+        {**REQUEST, 'n': 2},
+        {**REQUEST, 'session_id': 2},
+    ):
         assert (await executor.execute(request, '/v1/completions', False, _context())).status_code == 400
     assert (await executor.execute(REQUEST, '/v1/chat/completions', False, _context())).status_code == 400
     assert (await executor.execute(REQUEST, '/v1/completions', True, _context())).status_code == 400
@@ -212,6 +218,10 @@ async def test_actual_loopback_workers_use_http_status_and_do_not_follow_redirec
         data = await request.json()
         events.append('D')
         assert data['kv_transfer_params']['dlslime_stage_offer']['payload_sha256'] == DIGEST
+        if 'session_id' in data and not isinstance(data['session_id'], str):
+            raise web.HTTPBadRequest(reason='Input should be a valid string: body.session_id')
+        assert data['max_tokens'] == 2
+        assert data['temperature'] == 0.25
         if redirect:
             raise web.HTTPTemporaryRedirect(location='/unexpected')
         return web.json_response({'choices': [{'text': 'ok'}]})
@@ -238,7 +248,10 @@ async def test_actual_loopback_workers_use_http_status_and_do_not_follow_redirec
         stage_tenant='local-lab',
     )
     try:
-        result = await backend.handle_pd_request(REQUEST, 'm', '/v1/completions', False, _context(*urls))
+        # Serializing the actual OpenAI route model adds the default sentinel.
+        payload = CompletionRequest(**REQUEST, temperature=0.25).model_dump(exclude_none=True)
+        assert payload['session_id'] == -1
+        result = await backend.handle_pd_request(payload, 'm', '/v1/completions', False, _context(*urls))
         assert result.status_code == (502 if redirect else 200)
         if not redirect:
             assert json.loads(result.body) == {'choices': [{'text': 'ok'}]}
