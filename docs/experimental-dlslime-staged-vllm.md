@@ -48,7 +48,16 @@ actual cache owner. Scope it to tenant, model/layout, worker generation, exact
 token prefix and the native request ID the Worker will use. Bind a positive
 result to the same request; a stale, unavailable, partial or unclaimed report
 ranks as unknown, not a hit. Keep original routing for deployments without
-the measured capability. Record successful retrieval/token counts from the
+the measured capability. The separate
+[LMCache owner-restart experiment](https://github.com/hariag/gpustack/tree/0c38b0f8df1a60d77ba1dee655c12a61048b7881/hack/deeplink/lmcache-owner-epoch)
+shows how to validate an unchanged owner's real 512-token CPU retrieval versus
+a changed owner's rejection at retrieve for the same native request ID.
+That is NIXL/UCX, not evidence that this DLSlime transport has acquired an
+LMCache lease. A publisher's KV events can prioritize which owner to ask;
+only an owner-confirmed reservation and observed successful retrieval justify
+reporting cache reuse. Do not pass an asserted claim from a client into the
+engine: an authenticated control plane must bind it to the actual admitted
+request and confirm it again at retrieve. Record successful retrieval/token counts from the
 actual worker separately from routing hints, and measure Decode external-KV and
 local compute separately. Verify on two Prefill workers with known unequal
 cache contents, positive and no-hit controls, delayed/expired observations, a
