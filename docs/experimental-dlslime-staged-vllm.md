@@ -53,3 +53,30 @@ actual worker separately from routing hints, and measure Decode external-KV and
 local compute separately. Verify on two Prefill workers with known unequal
 cache contents, positive and no-hit controls, delayed/expired observations, a
 worker restart, and unchanged token IDs/output.
+
+## Optional single-request SSH lab driver
+
+From this source checkout, run
+`python experiments/dlslime_ssh_coordinator.py --config /path/to/local-only.json --port 8090`.
+Supply `DLROUTER_LAB_API_KEY` through the local process environment, and send the
+matching Bearer token to the loopback-only DLRouter API. It is separate from
+the optional upstream `OPENAI_API_KEY`. Do not commit the operator config.
+
+The JSON contains `model`, `tenant`, and `source` / `sink` objects. Each peer
+object requires `url` (its existing loopback-forwarded worker origin), `alias`
+(an operator-established strict host-key SSH target), `nic`, `python`
+(ABI-compatible interpreter), `sidecar` and `sidecar_sha256` (exact already
+installed `model_transfer_bound.py` from the experiment), and private,
+existing `work_root` and `stage` directories. Optional `socket` is an already
+authenticated local SSH multiplex socket; optional `sdk_env` supplies required
+vendor SDK environment names/values. Keep both worker ports private and scope
+the role/stage directories to that experiment.
+
+This driver orchestrates the tested sidecar's two specific payload sizes,
+5,505,024 and 7,340,032 bytes. It never reads/transports the KV contents over SSH.
+It exchanges current-peer descriptors, matches both readiness reports, permits
+the sink's receive, relays its exact current arm to the source, validates both
+native completion receipts and exit codes, then lets the adapter issue Decode.
+It serves a single active transfer per deployment pair and uses bounded local
+waits and a bounded remote sidecar process. There is no production coordinator
+service, no LMCache claim, and no GPU availability implied by starting the router.
