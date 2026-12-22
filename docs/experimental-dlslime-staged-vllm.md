@@ -89,3 +89,25 @@ native completion receipts and exit codes, then lets the adapter issue Decode.
 It serves a single active transfer per deployment pair and uses bounded local
 waits and a bounded remote sidecar process. There is no production coordinator
 service, no LMCache claim, and no GPU availability implied by starting the router.
+
+### Recorded hardware verification
+
+With the staged vLLM 0.33 Qwen3-0.6B lab on 6KD (Prefill) and BW150 (Decode),
+a request to the actual DLRouter HTTP endpoint returned 200 in 3.379 s.
+The two authenticated sidecar receipts matched the current attempt, pair and
+payload SHA; Decode accounted for 48 external KV prompt tokens, one locally
+computed token and zero local hits, and generated the same output as standalone
+BW150. The path used host-staged DLSlime RoCE, not GPU-direct. The 3.379 s
+measurement is a single request, not a throughput or latency benchmark.
+
+A deliberately nonmatching sink sidecar artifact digest returned 502 without
+advancing the Decoder's external-token counter; standalone still returned 200.
+The revised preflight verifies **both** artifacts and prepares both private
+directories before either sidecar can launch. The exact rejected attempt left
+no new KV or manifest, scratch directory contents, or sidecar QPs on either
+host, and no cleanup timeout was observed.
+
+Evidence log SHA-256 (logs retained in the isolated lab, not included here):
+success `36529cc53d4dfc685b20a3f491cb2253d92ed28b256f28b8ddde93f8cd465145`;
+bad-artifact control `44f763e454cb026422497d7921d752f4a9537ceb15f3b9fb70c33551e04593cf`.
+These are not GPUStack product deployment or LMCache locality acceptance.

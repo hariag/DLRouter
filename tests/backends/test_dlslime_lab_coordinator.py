@@ -18,12 +18,15 @@ class FakePeer:
         self.wire = wire
         self.own_desc = {'role': role, 'fixed-qpn': 5 if role == 'source' else 7}
         self.cleanup = AsyncMock()
+        self.verify_artifact = AsyncMock()
+        self.launch_count = 0
 
     async def prepare(self, attempt):
         return f'/tmp/mock/{self.role}/{attempt}'
 
     async def launch(self, role, _directory):
         assert role == self.role
+        self.launch_count += 1
         return FakeProcess()
 
     async def read(self, _, name):
@@ -97,3 +100,18 @@ async def test_lab_coordinator_refuses_old_arm_and_unconfigured_pair():
         await coordinator.stage(coordinator.pair, offer)
     assert 'sink-arm.json' not in wire['source']
     await coordinator.finish(coordinator.pair, offer.attempt)
+
+
+@pytest.mark.asyncio
+async def test_bad_artifact_on_one_side_launches_neither_side_and_cleans_the_attempt():
+    coordinator, offer, _ = _setup()
+    source, sink = coordinator.peers
+    sink.verify_artifact.side_effect = ValueError('invalid digest')
+    with pytest.raises(RuntimeError, match='preparation'):
+        await coordinator.stage(coordinator.pair, offer)
+    assert source.launch_count == 0
+    assert sink.launch_count == 0
+    await coordinator.finish(coordinator.pair, offer.attempt)
+    source.cleanup.assert_awaited_once_with(None, offer.attempt)
+    sink.cleanup.assert_awaited_once_with(None, offer.attempt)
+    assert coordinator._runs == {}

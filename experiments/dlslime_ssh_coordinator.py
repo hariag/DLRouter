@@ -136,8 +136,10 @@ class Peer:
     async def write(self, directory: str, name: str, value: dict[str, Any]) -> None:
         await self.run('python3', '-c', _WRITE, f'{directory}/{name}', json.dumps(value, separators=(',', ':')))
 
-    async def prepare(self, attempt: str) -> str:
+    async def verify_artifact(self) -> None:
         await self.run('python3', '-c', _CHECK, self.sidecar, self.sidecar_sha256)
+
+    async def prepare(self, attempt: str) -> str:
         template = f'{self.work_root.rstrip("/")}/dlrouter-stage.{attempt}.XXXXXXXX'
         directory = (await self.run('mktemp', '-d', '--', template)).strip()
         if not re.fullmatch(re.escape(template[:-8]) + r'[A-Za-z0-9]{8}', directory):
@@ -171,7 +173,12 @@ class Peer:
             names += [str(PurePosixPath(name).with_suffix('.router-tmp')) for name in _CONTROL_FILES]
             await self.run('rm', '-f', '--', *(f'{directory}/{name}' for name in names))
             await self.run('rmdir', '--', directory)
-        await self.run('rm', '-f', '--', f'{self.stage}/{attempt}.kv', f'{self.stage}/{attempt}.kv.tmp')
+        await self.run(
+            'rm',
+            '-f',
+            '--',
+            *(f'{self.stage}/{attempt}{suffix}' for suffix in ('.kv', '.kv.tmp', '.json', '.json.tmp')),
+        )
 
 
 @dataclass
@@ -203,22 +210,27 @@ class SSHLabCoordinator:
         run = _StageRun()
         self._runs[offer.attempt] = run
 
-        # Shield launch operations so cancellation cannot lose ownership of an
-        # allocated directory/process. Wait for their own bounded calls.
-        async def prepare(index: int, peer: Peer) -> None:
-            directory = await peer.prepare(offer.attempt)
-            run.directories[index] = directory
-            run.latest_start = monotonic()
-            run.processes.append(await peer.launch(('source', 'sink')[index], directory))
+        # No sidecar can start until both independently pinned artifacts
+        # and both attempt-scoped directories are confirmed.
+        await self._both(*(peer.verify_artifact() for peer in self.peers))
 
-        setups = asyncio.gather(*(prepare(i, peer) for i, peer in enumerate(self.peers)), return_exceptions=True)
-        try:
-            results = await asyncio.shield(setups)
-        except asyncio.CancelledError:
-            await asyncio.shield(setups)
-            raise
-        if any(isinstance(result, BaseException) for result in results):
-            raise RuntimeError('lab sidecar startup failed')
+        async def prepare(index: int, peer: Peer) -> None:
+            run.directories[index] = await peer.prepare(offer.attempt)
+
+        await self._both(*(prepare(i, peer) for i, peer in enumerate(self.peers)))
+
+        async def launch(peer: Peer, role: str, directory: str | None) -> None:
+            if directory is None:
+                raise RuntimeError('missing sidecar work directory')
+            run.latest_start = monotonic()
+            run.processes.append(await peer.launch(role, directory))
+
+        await self._both(
+            *(
+                launch(peer, role, directory)
+                for peer, role, directory in zip(self.peers, ('source', 'sink'), run.directories)
+            )
+        )
         source, sink = self.peers
         source_dir, sink_dir = run.directories
         if source_dir is None or sink_dir is None:
@@ -273,6 +285,19 @@ class SSHLabCoordinator:
             StageReceipt(source.url, pair_hash, offer.attempt, offer.payload_sha256, offer.nbytes),
             StageReceipt(sink.url, pair_hash, offer.attempt, offer.payload_sha256, offer.nbytes),
         )
+
+    @staticmethod
+    async def _both(*operations) -> None:
+        # Each control operation is bounded. Shield ownership-changing calls
+        # long enough to capture directories/processes even after cancellation.
+        setup = asyncio.gather(*operations, return_exceptions=True)
+        try:
+            results = await asyncio.shield(setup)
+        except asyncio.CancelledError:
+            await asyncio.shield(setup)
+            raise
+        if any(isinstance(result, BaseException) for result in results):
+            raise RuntimeError('lab sidecar preparation failed')
 
     async def finish(self, pair: PDPair, attempt: str) -> None:
         if pair != self.pair or not _ATTEMPT.fullmatch(attempt):
