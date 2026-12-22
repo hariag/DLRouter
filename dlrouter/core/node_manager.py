@@ -26,6 +26,7 @@ from dlrouter.routing.factory import create_routing_strategy
 
 if TYPE_CHECKING:
     from dlrouter.routing.base import BaseRoutingStrategy
+    from dlrouter.routing.observed_cache import ObservedPrefillFeedback
 
 
 logger = get_logger('dlrouter.node_manager')
@@ -43,6 +44,7 @@ class NodeManager:
         serving_strategy: The serving strategy enum.
         config_path: Path to persist node state.
         cache_status: Whether to cache status to file.
+        prefill_feedback: Optional historical feedback for dedicated Prefill pools.
     """
 
     def __init__(
@@ -52,6 +54,8 @@ class NodeManager:
         serving_strategy: ServingStrategy = (ServingStrategy.HYBRID),
         config_path: Optional[str] = None,
         cache_status: bool = True,
+        *,
+        prefill_feedback: Optional['ObservedPrefillFeedback'] = None,
     ) -> None:
         self.backend = backend
         self.serving_strategy = serving_strategy
@@ -63,6 +67,9 @@ class NodeManager:
         # heartbeat service discovery to invalidate its registered-address
         # cache so a restarted instance can be re-registered.
         self._remove_listeners: list[Callable[[str], None]] = []
+        self._prefill_feedback = prefill_feedback
+        if prefill_feedback is not None:
+            self.add_remove_listener(prefill_feedback.unbind_node)
 
         # Routing strategy
         self._routing_strategy_enum = routing_strategy
@@ -309,7 +316,14 @@ class NodeManager:
             Selected node URL, or None.
         """
         candidates = self.get_nodes(role)
-        return self._router.select_node(model_name, candidates, request_key)
+        selected = self._router.select_node(model_name, candidates, request_key)
+        if (
+            self._prefill_feedback is not None
+            and role == EngineRole.PREFILL
+            and self.routing_strategy == RoutingStrategy.MIN_EXPECTED_LATENCY
+        ):
+            return self._prefill_feedback.adjust(selected, model_name, candidates)
+        return selected
 
     # -- Request lifecycle tracking --
 
