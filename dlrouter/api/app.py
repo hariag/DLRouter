@@ -15,6 +15,7 @@ from dlrouter.api.routes import (
     models,
     nodes,
 )
+from dlrouter.backends.base import BaseBackend
 from dlrouter.backends.factory import create_backend
 from dlrouter.config import RouterConfig
 from dlrouter.constants import ServiceDiscoveryMode, ServingStrategy
@@ -46,12 +47,15 @@ logger = get_logger('dlrouter.app')
 
 def create_app(
     config: RouterConfig = None,
+    *,
+    backend_override: Optional[BaseBackend] = None,
 ) -> FastAPI:
     """Create and configure the FastAPI application.
 
     Args:
         config: Router configuration. Uses defaults
             if not provided.
+        backend_override: Preconfigured backend for an embedding deployment.
 
     Returns:
         Configured FastAPI application.
@@ -97,7 +101,9 @@ def create_app(
         set_api_keys(config.api_keys)
 
     # Backend
-    backend = create_backend(config.backend_type, config.backend_config)
+    backend = (
+        backend_override if backend_override is not None else create_backend(config.backend_type, config.backend_config)
+    )
 
     # Node manager
     node_manager = NodeManager(
@@ -112,8 +118,7 @@ def create_app(
     service_discovery: Optional[Any] = None
     discovery_mode = backend.preferred_discovery_mode(config.backend_config)
     use_discovery = discovery_mode is not None and (
-        config.serving_strategy == ServingStrategy.DISTSERVE
-        or discovery_mode == ServiceDiscoveryMode.NANOCTRL
+        config.serving_strategy == ServingStrategy.DISTSERVE or discovery_mode == ServiceDiscoveryMode.NANOCTRL
     )
     if use_discovery:
         service_discovery = backend.create_service_discovery(

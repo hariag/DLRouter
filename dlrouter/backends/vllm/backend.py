@@ -7,6 +7,7 @@ for vLLM inference engine, including PD disaggregation mode.
 import os
 from collections.abc import AsyncIterator
 from typing import TYPE_CHECKING, Any, Optional
+from urllib.parse import urlsplit
 
 import aiohttp
 import requests
@@ -16,6 +17,7 @@ from dlrouter.backends.http import BackendHTTPTransportMixin, StreamFraming
 from dlrouter.backends.pd import PDExecutor, PDPairSelector, TwoStageTransferExecutor
 from dlrouter.backends.utils import normalize_backend_url, parse_csv_list
 from dlrouter.backends.vllm.config import VLLMPDConfig
+from dlrouter.backends.vllm.dlslime_stage import DLSlimeStageExecutor
 from dlrouter.backends.vllm.dp_url import expand_dp_aware_urls, normalize_dp_aware_url, parse_dp_rank
 from dlrouter.backends.vllm.kv_transfer import VLLMKVTransferAdapter
 from dlrouter.constants import (
@@ -28,6 +30,7 @@ from dlrouter.logger import get_logger
 
 
 if TYPE_CHECKING:
+    from dlrouter.backends.vllm.dlslime_stage import StageCoordinator
     from dlrouter.core.node_manager import NodeManager
     from dlrouter.core.service_discovery.base import BaseServiceDiscovery
 
@@ -36,6 +39,26 @@ logger = get_logger('dlrouter.backends.vllm')
 
 DEFAULT_POOL_CONNECTIONS = 100
 DEFAULT_POOL_MAXSIZE = 100
+
+
+def _stage_endpoint(url: str) -> str:
+    value = normalize_backend_url(url)
+    if '://' not in value:
+        value = 'http://' + value
+    parts = urlsplit(value)
+    # The existing static NodeInfo path rebuilds node URLs as HTTP.
+    if (
+        parts.scheme != 'http'
+        or not parts.hostname
+        or parts.port is None
+        or parts.path
+        or parts.query
+        or parts.fragment
+        or parts.username is not None
+        or parts.password is not None
+    ):
+        raise ValueError('staged vLLM requires a static internal HTTP host and port')
+    return value
 
 
 class VLLMBackend(BackendHTTPTransportMixin, BaseBackend):
@@ -48,6 +71,9 @@ class VLLMBackend(BackendHTTPTransportMixin, BaseBackend):
         pd_config: Optional[VLLMPDConfig] = None,
         pool_connections: int = DEFAULT_POOL_CONNECTIONS,
         pool_maxsize: int = DEFAULT_POOL_MAXSIZE,
+        *,
+        stage_coordinator: Optional['StageCoordinator'] = None,
+        stage_tenant: Optional[str] = None,
     ) -> None:
         self.pd_config = pd_config or VLLMPDConfig()
         self._timeout = aiohttp.ClientTimeout(total=AIOHTTP_TIMEOUT)
@@ -63,6 +89,23 @@ class VLLMBackend(BackendHTTPTransportMixin, BaseBackend):
         self._session: Optional[aiohttp.ClientSession] = None
         self._session_lock = None
         self._two_stage_executor: Optional[TwoStageTransferExecutor] = None
+        self._staged_executor: Optional[DLSlimeStageExecutor] = None
+        self._stage_nodes: frozenset[str] = frozenset()
+        if stage_coordinator is not None:
+            if stage_tenant is None or not self.pd_config.prefill_urls or not self.pd_config.decode_urls:
+                raise ValueError('DLSlime staging requires a deployment tenant and static P/D URLs')
+            if self.pd_config.intra_node_data_parallel_size != 1:
+                raise ValueError('DLSlime staging does not support DP-aware logical nodes')
+            prefill_urls = frozenset(map(_stage_endpoint, self.pd_config.prefill_urls))
+            decode_urls = frozenset(map(_stage_endpoint, self.pd_config.decode_urls))
+            if prefill_urls & decode_urls:
+                raise ValueError('staged P/D URLs must be disjoint')
+            self._stage_nodes = prefill_urls | decode_urls
+            self._staged_executor = DLSlimeStageExecutor(
+                self, stage_coordinator, tenant=stage_tenant, prefill_urls=prefill_urls, decode_urls=decode_urls
+            )
+        elif stage_tenant is not None:
+            raise ValueError('DLSlime staging requires a trusted coordinator')
 
     @classmethod
     def create(cls, parsed_config: Any = None) -> 'VLLMBackend':
@@ -130,6 +173,31 @@ class VLLMBackend(BackendHTTPTransportMixin, BaseBackend):
         except Exception as e:
             logger.error(f'Forward with request_id error: {e}')
             raise
+
+    async def forward_staged_request(
+        self, node_url: str, request_data: dict[str, Any], request_id: str
+    ) -> dict[str, Any]:
+        """Status-check the restricted DLSlime completion route."""
+        if node_url not in self._stage_nodes or normalize_dp_aware_url(node_url) != node_url:
+            raise ValueError('staged PD node is not in the static deployment')
+        session = await self._get_session()
+        headers = {
+            'Authorization': f'Bearer {os.environ.get("OPENAI_API_KEY", "")}',
+            'X-Request-Id': request_id,
+        }
+        async with session.post(
+            node_url + '/v1/completions',
+            json=request_data,
+            headers=headers,
+            timeout=self._timeout,
+            allow_redirects=False,
+        ) as response:
+            if response.status != 200:
+                raise ValueError('staged PD worker returned non-success status')
+            result = await response.json()
+            if not isinstance(result, dict):
+                raise ValueError('staged PD worker returned invalid JSON')
+            return result
 
     async def stream_forward_with_request_id(
         self,
@@ -330,6 +398,9 @@ class VLLMBackend(BackendHTTPTransportMixin, BaseBackend):
 
     def _get_pd_executor(self) -> PDExecutor:
         """Return the executor configured by the vLLM PD protocol."""
+        if self._staged_executor is not None:
+            return self._staged_executor
+
         if self.pd_config.pd_protocol == 'two_stage_kv_transfer':
             return self._get_two_stage_executor()
 
